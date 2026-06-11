@@ -1,0 +1,34 @@
+# Prometheus (scrapes cloud + edge actuator endpoints) + Grafana + kafka-exporter.
+services:
+  prometheus:
+    restart: always
+    image: "prom/prometheus:v3.1.0"
+    networks: [cloud_net, edge_net]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+
+  grafana:
+    restart: always
+    image: "grafana/grafana:11.4.0"
+    networks: [cloud_net]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ../monitoring/grafana/provisioning:/etc/grafana/provisioning
+
+  kafka-exporter:
+    restart: always
+    image: "danielqsj/kafka-exporter:v1.8.0"
+    networks: [cloud_net]
+    command:
+      - "--kafka.server=kafka:9092"
+      - "--group.filter=.*"
+      - "--topic.filter=.*"
+    ports:
+      - "9308:9308"
+    depends_on: [kafka]

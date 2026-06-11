@@ -1,0 +1,11 @@
+# Toxiproxy — the only bridge between cloud_net and edge_net.
+# Simulates the ExpressRoute WAN link for the edge GRPC connection.
+# Proxy "edge-grpc": listen 0.0.0.0:7070 -> upstream haproxy:7070 (cloud).
+# Configured by scripts/toxiproxy-init.sh via API (host port 8474).
+services:
+  toxiproxy:
+    restart: always
+    image: "ghcr.io/shopify/toxiproxy:2.9.0"
+    networks: [cloud_net, edge_net]
+    ports:
+      - "8474:8474"

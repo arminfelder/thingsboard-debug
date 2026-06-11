@@ -1,0 +1,65 @@
+From 8cadd4a2853fd342cae0c807877bc2e92d1019cb Mon Sep 17 00:00:00 2001
+From: Armin Felder <armin.felder@gmail.com>
+Date: Thu, 11 Jun 2026 23:51:27 +0200
+Subject: [PATCH] Add grace period before force-reconnect while awaiting edge
+ configuration
+
+The reconnect task runs at a fixed rate (CLOUD_RECONNECT_TIMEOUT, 3s
+default) and force-disconnects before each new connect attempt. It is
+only cancelled in onEdgeUpdate(), i.e. once the server has delivered
+the EdgeConfiguration. A server that needs more than one reconnect
+period for that (e.g. while replacing the previous session and draining
+a large backlog after an outage) gets its freshly established channel
+torn down again and again - a reconnect loop that persists until the
+edge process is restarted.
+
+After a connect attempt succeeds, give the server a grace period of
+three reconnect periods to complete the application-level handshake
+before force-reconnecting again.
+---
+ .../service/cloud/rpc/BaseGrpcClientManager.java   | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/application/src/main/java/org/thingsboard/server/service/cloud/rpc/BaseGrpcClientManager.java b/application/src/main/java/org/thingsboard/server/service/cloud/rpc/BaseGrpcClientManager.java
+index a4b15d0187..2ff22e0eb0 100644
+--- a/application/src/main/java/org/thingsboard/server/service/cloud/rpc/BaseGrpcClientManager.java
++++ b/application/src/main/java/org/thingsboard/server/service/cloud/rpc/BaseGrpcClientManager.java
+@@ -76,6 +76,7 @@ public class BaseGrpcClientManager extends TbApplicationEventListener<PartitionC
+     private ScheduledExecutorService reconnectExecutor;
+     private ScheduledFuture<?> connectFuture;
+     private ScheduledFuture<?> reconnectFuture;
++    private volatile long lastReconnectAttemptTs;
+ 
+     @Override
+     protected void onTbApplicationEvent(PartitionChangeEvent event) {
+@@ -173,7 +174,19 @@ public class BaseGrpcClientManager extends TbApplicationEventListener<PartitionC
+         connectionStatusManager.updateConnectivityStatus(false);
+ 
+         if (reconnectFuture == null) {
++            lastReconnectAttemptTs = 0;
+             reconnectFuture = reconnectExecutor.scheduleAtFixedRate(() -> {
++                // This task is cancelled in onEdgeUpdate() once the server delivers the
++                // EdgeConfiguration. A busy server (e.g. draining a large backlog after an
++                // outage) may need more than one reconnect period for that, and tearing the
++                // fresh connection down again would restart the handshake from scratch in an
++                // endless loop. So after a successful connect attempt, give the server a few
++                // periods of grace before force-reconnecting.
++                long gracePeriodMs = edgeInfo.getReconnectTimeoutMs() * 3;
++                if (lastReconnectAttemptTs > 0 && System.currentTimeMillis() - lastReconnectAttemptTs < gracePeriodMs) {
++                    log.debug("Connect attempt is in progress, awaiting edge configuration from the server");
++                    return;
++                }
+                 log.info("Trying to reconnect due to the error: {}!", e.getMessage());
+                 try {
+                     edgeRpcClient.disconnect(true);
+@@ -186,6 +199,7 @@ public class BaseGrpcClientManager extends TbApplicationEventListener<PartitionC
+                             this::onEdgeUpdate,
+                             this::onDownlink,
+                             this::scheduleReconnect);
++                    lastReconnectAttemptTs = System.currentTimeMillis();
+                 } catch (Exception ex) {
+                     log.error("Exception during connect: {}", ex.getMessage());
+                 }
+-- 
+2.53.0
+

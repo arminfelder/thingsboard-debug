@@ -1,0 +1,190 @@
+# ThingsBoard cloud — MSA topology (2x core, 2x rule-engine, 2x mqtt/http transport)
+# with Kafka queue, Valkey cache, PostgreSQL. Adapted from thingsboard_src2/docker/.
+networks:
+  cloud_net:
+    name: tbsync_cloud_net
+
+volumes:
+  cloud-postgres-data:
+  cloud-kafka-data:
+  cloud-valkey-data:
+
+services:
+  zookeeper:
+    restart: always
+    image: "zookeeper:3.8.1"
+    networks: [cloud_net]
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_SERVERS: server.1=zookeeper:2888:3888;zookeeper:2181
+      ZOO_ADMINSERVER_ENABLED: "false"
+
+  kafka:
+    restart: always
+    image: "bitnamilegacy/kafka:4.0"
+    networks: [cloud_net]
+    env_file: [env/kafka.env]
+    volumes:
+      - cloud-kafka-data:/bitnami/kafka
+
+  valkey:
+    restart: always
+    image: "bitnamilegacy/valkey:8.0"
+    networks: [cloud_net]
+    environment:
+      ALLOW_EMPTY_PASSWORD: "yes"
+    volumes:
+      - cloud-valkey-data:/bitnami/valkey/data
+
+  postgres:
+    restart: always
+    image: "postgres:16"
+    networks: [cloud_net]
+    environment:
+      POSTGRES_DB: thingsboard
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - cloud-postgres-data:/var/lib/postgresql/data
+
+  tb-js-executor:
+    restart: always
+    image: "thingsboard/tb-js-executor:${TB_VERSION}"
+    networks: [cloud_net]
+    deploy:
+      replicas: 2
+    env_file: [env/tb-js-executor.env]
+    depends_on: [kafka]
+
+  tb-core1:
+    restart: always
+    image: "thingsboard/tb-node:${TB_VERSION}"
+    networks: [cloud_net]
+    logging: &tb-logging
+      driver: "json-file"
+      options:
+        max-size: "200m"
+        max-file: "10"
+    environment:
+      TB_SERVICE_ID: tb-core1
+      TB_SERVICE_TYPE: tb-core
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-node.env]
+    volumes:
+      - ./tb-node/conf:/config
+    depends_on: [zookeeper, kafka, valkey, postgres, tb-js-executor]
+
+  tb-core2:
+    restart: always
+    image: "thingsboard/tb-node:${TB_VERSION}"
+    networks: [cloud_net]
+    logging: *tb-logging
+    environment:
+      TB_SERVICE_ID: tb-core2
+      TB_SERVICE_TYPE: tb-core
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-node.env]
+    volumes:
+      - ./tb-node/conf:/config
+    depends_on: [zookeeper, kafka, valkey, postgres, tb-js-executor]
+
+  tb-rule-engine1:
+    restart: always
+    image: "thingsboard/tb-node:${TB_VERSION}"
+    networks: [cloud_net]
+    logging: *tb-logging
+    environment:
+      TB_SERVICE_ID: tb-rule-engine1
+      TB_SERVICE_TYPE: tb-rule-engine
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-node.env]
+    volumes:
+      - ./tb-node/conf:/config
+    depends_on: [zookeeper, kafka, valkey, postgres, tb-js-executor]
+
+  tb-rule-engine2:
+    restart: always
+    image: "thingsboard/tb-node:${TB_VERSION}"
+    networks: [cloud_net]
+    logging: *tb-logging
+    environment:
+      TB_SERVICE_ID: tb-rule-engine2
+      TB_SERVICE_TYPE: tb-rule-engine
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-node.env]
+    volumes:
+      - ./tb-node/conf:/config
+    depends_on: [zookeeper, kafka, valkey, postgres, tb-js-executor]
+
+  tb-mqtt-transport1:
+    restart: always
+    image: "thingsboard/tb-mqtt-transport:${TB_VERSION}"
+    networks: [cloud_net]
+    environment:
+      TB_SERVICE_ID: tb-mqtt-transport1
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-mqtt-transport.env]
+    volumes:
+      - ./tb-transports/mqtt/conf:/config
+    depends_on: [zookeeper, kafka, tb-core1, tb-core2]
+
+  tb-mqtt-transport2:
+    restart: always
+    image: "thingsboard/tb-mqtt-transport:${TB_VERSION}"
+    networks: [cloud_net]
+    environment:
+      TB_SERVICE_ID: tb-mqtt-transport2
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-mqtt-transport.env]
+    volumes:
+      - ./tb-transports/mqtt/conf:/config
+    depends_on: [zookeeper, kafka, tb-core1, tb-core2]
+
+  tb-http-transport1:
+    restart: always
+    image: "thingsboard/tb-http-transport:${TB_VERSION}"
+    networks: [cloud_net]
+    environment:
+      TB_SERVICE_ID: tb-http-transport1
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-http-transport.env]
+    volumes:
+      - ./tb-transports/http/conf:/config
+    depends_on: [zookeeper, kafka, tb-core1, tb-core2]
+
+  tb-http-transport2:
+    restart: always
+    image: "thingsboard/tb-http-transport:${TB_VERSION}"
+    networks: [cloud_net]
+    environment:
+      TB_SERVICE_ID: tb-http-transport2
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD}"
+    env_file: [env/tb-http-transport.env]
+    volumes:
+      - ./tb-transports/http/conf:/config
+    depends_on: [zookeeper, kafka, tb-core1, tb-core2]
+
+  tb-web-ui1:
+    restart: always
+    image: "thingsboard/tb-web-ui:${TB_VERSION}"
+    networks: [cloud_net]
+    env_file: [env/tb-web-ui.env]
+
+  haproxy:
+    restart: always
+    image: thingsboard/haproxy-certbot:2.2.33-alpine
+    networks: [cloud_net]
+    volumes:
+      - ./haproxy:/config
+    ports:
+      - "8080:80"
+      - "1883:1883"
+      - "9999:9999"
+    cap_add:
+      - NET_ADMIN
+    environment:
+      HTTP_PORT: 80
+      HTTPS_PORT: 443
+      MQTT_PORT: 1883
+      EDGES_RPC_PORT: 7070
+      FORCE_HTTPS_REDIRECT: "false"
+    depends_on: [tb-core1, tb-core2, tb-web-ui1, tb-mqtt-transport1, tb-mqtt-transport2, tb-http-transport1, tb-http-transport2]

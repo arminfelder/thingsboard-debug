@@ -1,0 +1,68 @@
+# ThingsBoard Edge — single monolith + own kafka/zookeeper/postgres on isolated
+# edge network. Connects to cloud ONLY via toxiproxy:7070 (simulated ExpressRoute).
+# Adapted from thingsboard-edge/docker-edge/.
+networks:
+  edge_net:
+    name: tbsync_edge_net
+
+volumes:
+  edge-postgres-data:
+  edge-kafka-data:
+
+services:
+  edge-zookeeper:
+    restart: always
+    # 3.8.0 (source default) ships a JDK hitting cgroup-v2 NPE on newer kernels
+    image: "zookeeper:3.8.1"
+    networks: [edge_net]
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_SERVERS: server.1=edge-zookeeper:2888:3888;edge-zookeeper:2181
+      ZOO_ADMINSERVER_ENABLED: "false"
+
+  edge-kafka:
+    restart: always
+    image: "bitnamilegacy/kafka:3.8.1"
+    networks: [edge_net]
+    environment:
+      KAFKA_CFG_ADVERTISED_LISTENERS: "INSIDE://:9094,OUTSIDE://edge-kafka:9092"
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "0@edge-kafka:9093"
+    env_file: [env/edge-kafka.env]
+    volumes:
+      - edge-kafka-data:/bitnami/kafka
+    depends_on: [edge-zookeeper]
+
+  edge-postgres:
+    restart: always
+    image: "postgres:16"
+    networks: [edge_net]
+    environment:
+      POSTGRES_DB: tb_edge
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - edge-postgres-data:/var/lib/postgresql/data
+
+  tb-edge:
+    restart: always
+    image: "thingsboard/tb-edge-node:${TB_EDGE_VERSION}"
+    networks: [edge_net]
+    ports:
+      - "18080:8080"
+      - "11883:1883"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "200m"
+        max-file: "10"
+    environment:
+      TB_SERVICE_ID: tb-edge
+      TB_SERVICE_TYPE: monolith
+      JAVA_OPTS: "${JAVA_OPTS_EDGE}"
+      CLOUD_ROUTING_KEY: "${CLOUD_ROUTING_KEY}"
+      CLOUD_ROUTING_SECRET: "${CLOUD_ROUTING_SECRET}"
+      CLOUD_RPC_HOST: toxiproxy
+      CLOUD_RPC_PORT: 7070
+    env_file: [env/tb-edge.env]
+    volumes:
+      - ./tb-edge/conf:/config
+    depends_on: [edge-zookeeper, edge-kafka, edge-postgres]

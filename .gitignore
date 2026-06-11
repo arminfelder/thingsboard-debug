@@ -1,0 +1,5 @@
+reports/
+state/
+.env.edge
+*.log
+__pycache__/

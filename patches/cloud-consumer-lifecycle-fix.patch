@@ -1,0 +1,469 @@
+diff --git a/application/src/main/java/org/thingsboard/server/service/edge/rpc/EdgeGrpcSession.java b/application/src/main/java/org/thingsboard/server/service/edge/rpc/EdgeGrpcSession.java
+index 2b026f207f..4f5994076e 100644
+--- a/application/src/main/java/org/thingsboard/server/service/edge/rpc/EdgeGrpcSession.java
++++ b/application/src/main/java/org/thingsboard/server/service/edge/rpc/EdgeGrpcSession.java
+@@ -770,7 +770,7 @@ public abstract class EdgeGrpcSession implements Closeable {
+         ctx.getClusterService().onEdgeEventUpdate(new EdgeEventUpdateMsg(edge.getTenantId(), edge.getId()));
+     }
+ 
+-    private void stopCurrentSendDownlinkMsgsTask(Boolean isInterrupted) {
++    protected void stopCurrentSendDownlinkMsgsTask(Boolean isInterrupted) {
+         if (sessionState.getSendDownlinkMsgsFuture() != null && !sessionState.getSendDownlinkMsgsFuture().isDone()) {
+             sessionState.getSendDownlinkMsgsFuture().set(isInterrupted);
+         }
+diff --git a/application/src/main/java/org/thingsboard/server/service/edge/rpc/KafkaEdgeGrpcSession.java b/application/src/main/java/org/thingsboard/server/service/edge/rpc/KafkaEdgeGrpcSession.java
+index f7e729c6b7..5441dc883d 100644
+--- a/application/src/main/java/org/thingsboard/server/service/edge/rpc/KafkaEdgeGrpcSession.java
++++ b/application/src/main/java/org/thingsboard/server/service/edge/rpc/KafkaEdgeGrpcSession.java
+@@ -146,6 +146,10 @@ public class KafkaEdgeGrpcSession extends EdgeGrpcSession {
+ 
+     @Override
+     public boolean destroy() {
++        // Unblock the consumer loop first: processMsgs() may be parked on the send-downlink
++        // future of a batch that the (now gone) edge will never acknowledge. Completing it as
++        // interrupted lets the loop observe the stop flag instead of stalling consumer.stop().
++        stopCurrentSendDownlinkMsgsTask(true);
+         try {
+             if (consumer != null) {
+                 log.info("[{}][{}] Stopping edge event consumer...", tenantId, edge != null ? edge.getId() : null);
+@@ -170,9 +174,15 @@ public class KafkaEdgeGrpcSession extends EdgeGrpcSession {
+ 
+     private void awaitConsumerTermination() {
+         try {
+-            consumerExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
++            if (!consumerExecutor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)) {
++                // A consumer thread that survives here still heartbeats its kafka group and
++                // starves the consumer of the next session for this edge — force interrupt.
++                log.warn("[{}][{}] Consumer executor did not terminate in time, forcing shutdown", tenantId, edge.getId());
++                consumerExecutor.shutdownNow();
++            }
+         } catch (InterruptedException ie) {
+             log.warn("[{}][{}] Interrupted while awaiting consumer executor termination", tenantId, edge.getId());
++            consumerExecutor.shutdownNow();
+         }
+     }
+ 
+diff --git a/common/queue/src/main/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManager.java b/common/queue/src/main/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManager.java
+index 4adc0354c4..fd4af16add 100644
+--- a/common/queue/src/main/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManager.java
++++ b/common/queue/src/main/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManager.java
+@@ -35,11 +35,14 @@ import java.util.function.Supplier;
+ @Slf4j
+ public class QueueConsumerManager<M extends TbQueueMsg> {
+ 
++    public static final long DEFAULT_STOP_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(10);
++
+     private final String name;
+     private final MsgPackProcessor<M> msgPackProcessor;
+     private final long pollInterval;
+     private final ExecutorService consumerExecutor;
+     private final String threadPrefix;
++    private final long stopTimeoutMs;
+ 
+     @Getter
+     private final TbQueueConsumer<M> consumer;
+@@ -49,12 +52,14 @@ public class QueueConsumerManager<M extends TbQueueMsg> {
+     @Builder
+     public QueueConsumerManager(String name, MsgPackProcessor<M> msgPackProcessor,
+                                 long pollInterval, Supplier<TbQueueConsumer<M>> consumerCreator,
+-                                ExecutorService consumerExecutor, String threadPrefix) {
++                                ExecutorService consumerExecutor, String threadPrefix,
++                                Long stopTimeoutMs) {
+         this.name = name;
+         this.pollInterval = pollInterval;
+         this.msgPackProcessor = msgPackProcessor;
+         this.consumerExecutor = consumerExecutor;
+         this.threadPrefix = threadPrefix;
++        this.stopTimeoutMs = stopTimeoutMs != null ? stopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
+         this.consumer = consumerCreator.get();
+     }
+ 
+@@ -106,11 +111,20 @@ public class QueueConsumerManager<M extends TbQueueMsg> {
+         log.debug("[{}] Stopping consumer", name);
+         stopped = true;
+         consumer.unsubscribe();
++        if (consumerTask == null) {
++            return;
++        }
+         try {
+-            if (consumerTask != null) {
+-                consumerTask.get(10, TimeUnit.SECONDS);
+-            }
+-        } catch (InterruptedException | ExecutionException | TimeoutException e) {
++            consumerTask.get(stopTimeoutMs, TimeUnit.MILLISECONDS);
++        } catch (TimeoutException e) {
++            // The loop did not finish in time: it is most likely blocked inside the message pack
++            // processor (e.g. waiting for a downlink delivery that will never be acknowledged).
++            // A leftover consumer keeps its group membership alive via heartbeats and thereby
++            // blocks a replacement consumer of the same group from getting partitions assigned,
++            // so we must interrupt it instead of abandoning it.
++            log.warn("[{}] Consumer loop did not stop in {} ms, interrupting it", name, stopTimeoutMs);
++            consumerTask.cancel(true);
++        } catch (InterruptedException | ExecutionException e) {
+             log.error("[{}] Failed to await consumer loop stop", name, e);
+         }
+     }
+diff --git a/common/queue/src/test/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManagerTest.java b/common/queue/src/test/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManagerTest.java
+new file mode 100644
+index 0000000000..1c7b1e45a8
+--- /dev/null
++++ b/common/queue/src/test/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManagerTest.java
+@@ -0,0 +1,176 @@
++/**
++ * Copyright © 2016-2026 The Thingsboard Authors
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.thingsboard.server.queue.common.consumer;
++
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
++import org.mockito.Mock;
++import org.mockito.junit.jupiter.MockitoExtension;
++import org.thingsboard.server.queue.TbQueueConsumer;
++import org.thingsboard.server.queue.TbQueueMsg;
++
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static java.util.Collections.emptyList;
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.awaitility.Awaitility.await;
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.BDDMockito.atLeastOnce;
++import static org.mockito.BDDMockito.lenient;
++import static org.mockito.BDDMockito.mock;
++import static org.mockito.BDDMockito.verify;
++import static org.mockito.BDDMockito.willAnswer;
++import static org.mockito.BDDMockito.willReturn;
++
++/**
++ * The consumer loop spends most of its life either polling the queue or inside the
++ * msg pack processor. Stopping it must work in both situations: a stop request that
++ * cannot terminate the loop leaves a zombie consumer behind, which (for kafka) keeps
++ * its group membership alive via heartbeats and blocks the next consumer of the same
++ * group from getting partitions assigned (see edge downlink starvation after session
++ * handover).
++ */
++@ExtendWith(MockitoExtension.class)
++public class QueueConsumerManagerTest {
++
++    private static final long POLL_INTERVAL_MS = 10;
++    private static final long SHORT_STOP_TIMEOUT_MS = 200;
++
++    @Mock
++    TbQueueConsumer<TbQueueMsg> consumer;
++
++    ExecutorService consumerExecutor;
++
++    @BeforeEach
++    void setUp() {
++        consumerExecutor = Executors.newSingleThreadExecutor();
++    }
++
++    @AfterEach
++    void tearDown() {
++        consumerExecutor.shutdownNow();
++    }
++
++    @Test
++    void stopShouldCompleteGracefullyWhenConsumerLoopIsIdle() {
++        // the real consumer template sleeps inside poll() when there is nothing to read
++        willAnswer(invocation -> {
++            Thread.sleep(POLL_INTERVAL_MS);
++            return emptyList();
++        }).given(consumer).poll(anyLong());
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++        });
++        manager.subscribe();
++        manager.launch();
++        awaitAtLeastOnePoll();
++
++        manager.stop();
++
++        verify(consumer).unsubscribe();
++        assertThat(consumerLoopHasExited()).as("consumer loop thread released").isTrue();
++    }
++
++    @Test
++    void stopShouldInterruptConsumerLoopThatIsBlockedInProcessing() throws Exception {
++        CountDownLatch processingStarted = new CountDownLatch(1);
++        CountDownLatch neverReleased = new CountDownLatch(1);
++        willReturn(List.of(mock(TbQueueMsg.class))).given(consumer).poll(anyLong());
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++            processingStarted.countDown();
++            // simulates waiting for a downlink delivery that will never be acknowledged
++            neverReleased.await();
++        });
++        manager.launch();
++        assertThat(processingStarted.await(5, TimeUnit.SECONDS))
++                .as("processor entered its blocking section").isTrue();
++
++        long stopStarted = System.currentTimeMillis();
++        manager.stop();
++
++        assertThat(System.currentTimeMillis() - stopStarted)
++                .as("stop() must not hang much longer than the configured stop timeout")
++                .isLessThan(SHORT_STOP_TIMEOUT_MS + 3000);
++        assertThat(consumerLoopHasExited())
++                .as("blocked consumer loop must be interrupted, not abandoned").isTrue();
++    }
++
++    @Test
++    void stopShouldReturnImmediatelyWhenConsumerWasNeverLaunched() {
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++        });
++
++        manager.stop();
++
++        verify(consumer).unsubscribe();
++    }
++
++    @Test
++    void consumerLoopShouldSurviveProcessorFailuresAndKeepPolling() {
++        AtomicInteger processedBatches = new AtomicInteger();
++        willReturn(List.of(mock(TbQueueMsg.class))).given(consumer).poll(anyLong());
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++            if (processedBatches.incrementAndGet() == 1) {
++                throw new RuntimeException("transient failure on the first batch");
++            }
++        });
++        manager.launch();
++
++        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
++                assertThat(processedBatches.get())
++                        .as("loop keeps processing after a processor failure")
++                        .isGreaterThanOrEqualTo(2));
++
++        manager.stop();
++    }
++
++    private QueueConsumerManager<TbQueueMsg> managerWith(QueueConsumerManager.MsgPackProcessor<TbQueueMsg> processor) {
++        lenient().when(consumer.isStopped()).thenReturn(false);
++        return QueueConsumerManager.<TbQueueMsg>builder()
++                .name("test-consumer")
++                .msgPackProcessor(processor)
++                .pollInterval(POLL_INTERVAL_MS)
++                .consumerCreator(() -> consumer)
++                .consumerExecutor(consumerExecutor)
++                .stopTimeoutMs(SHORT_STOP_TIMEOUT_MS)
++                .build();
++    }
++
++    private void awaitAtLeastOnePoll() {
++        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(consumer, atLeastOnce()).poll(anyLong()));
++    }
++
++    /**
++     * The single-threaded consumer executor can only run this probe task once the
++     * consumer loop has actually finished — a hung loop keeps the thread forever.
++     */
++    private boolean consumerLoopHasExited() {
++        try {
++            consumerExecutor.submit(() -> {
++            }).get(5, TimeUnit.SECONDS);
++            return true;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++}
+diff --git a/common/queue/src/test/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManagerTest.java b/common/queue/src/test/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManagerTest.java
+new file mode 100644
+index 0000000000..1c7b1e45a8
+--- /dev/null
++++ b/common/queue/src/test/java/org/thingsboard/server/queue/common/consumer/QueueConsumerManagerTest.java
+@@ -0,0 +1,176 @@
++/**
++ * Copyright © 2016-2026 The Thingsboard Authors
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.thingsboard.server.queue.common.consumer;
++
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
++import org.mockito.Mock;
++import org.mockito.junit.jupiter.MockitoExtension;
++import org.thingsboard.server.queue.TbQueueConsumer;
++import org.thingsboard.server.queue.TbQueueMsg;
++
++import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static java.util.Collections.emptyList;
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.awaitility.Awaitility.await;
++import static org.mockito.ArgumentMatchers.anyLong;
++import static org.mockito.BDDMockito.atLeastOnce;
++import static org.mockito.BDDMockito.lenient;
++import static org.mockito.BDDMockito.mock;
++import static org.mockito.BDDMockito.verify;
++import static org.mockito.BDDMockito.willAnswer;
++import static org.mockito.BDDMockito.willReturn;
++
++/**
++ * The consumer loop spends most of its life either polling the queue or inside the
++ * msg pack processor. Stopping it must work in both situations: a stop request that
++ * cannot terminate the loop leaves a zombie consumer behind, which (for kafka) keeps
++ * its group membership alive via heartbeats and blocks the next consumer of the same
++ * group from getting partitions assigned (see edge downlink starvation after session
++ * handover).
++ */
++@ExtendWith(MockitoExtension.class)
++public class QueueConsumerManagerTest {
++
++    private static final long POLL_INTERVAL_MS = 10;
++    private static final long SHORT_STOP_TIMEOUT_MS = 200;
++
++    @Mock
++    TbQueueConsumer<TbQueueMsg> consumer;
++
++    ExecutorService consumerExecutor;
++
++    @BeforeEach
++    void setUp() {
++        consumerExecutor = Executors.newSingleThreadExecutor();
++    }
++
++    @AfterEach
++    void tearDown() {
++        consumerExecutor.shutdownNow();
++    }
++
++    @Test
++    void stopShouldCompleteGracefullyWhenConsumerLoopIsIdle() {
++        // the real consumer template sleeps inside poll() when there is nothing to read
++        willAnswer(invocation -> {
++            Thread.sleep(POLL_INTERVAL_MS);
++            return emptyList();
++        }).given(consumer).poll(anyLong());
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++        });
++        manager.subscribe();
++        manager.launch();
++        awaitAtLeastOnePoll();
++
++        manager.stop();
++
++        verify(consumer).unsubscribe();
++        assertThat(consumerLoopHasExited()).as("consumer loop thread released").isTrue();
++    }
++
++    @Test
++    void stopShouldInterruptConsumerLoopThatIsBlockedInProcessing() throws Exception {
++        CountDownLatch processingStarted = new CountDownLatch(1);
++        CountDownLatch neverReleased = new CountDownLatch(1);
++        willReturn(List.of(mock(TbQueueMsg.class))).given(consumer).poll(anyLong());
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++            processingStarted.countDown();
++            // simulates waiting for a downlink delivery that will never be acknowledged
++            neverReleased.await();
++        });
++        manager.launch();
++        assertThat(processingStarted.await(5, TimeUnit.SECONDS))
++                .as("processor entered its blocking section").isTrue();
++
++        long stopStarted = System.currentTimeMillis();
++        manager.stop();
++
++        assertThat(System.currentTimeMillis() - stopStarted)
++                .as("stop() must not hang much longer than the configured stop timeout")
++                .isLessThan(SHORT_STOP_TIMEOUT_MS + 3000);
++        assertThat(consumerLoopHasExited())
++                .as("blocked consumer loop must be interrupted, not abandoned").isTrue();
++    }
++
++    @Test
++    void stopShouldReturnImmediatelyWhenConsumerWasNeverLaunched() {
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++        });
++
++        manager.stop();
++
++        verify(consumer).unsubscribe();
++    }
++
++    @Test
++    void consumerLoopShouldSurviveProcessorFailuresAndKeepPolling() {
++        AtomicInteger processedBatches = new AtomicInteger();
++        willReturn(List.of(mock(TbQueueMsg.class))).given(consumer).poll(anyLong());
++        QueueConsumerManager<TbQueueMsg> manager = managerWith((msgs, c) -> {
++            if (processedBatches.incrementAndGet() == 1) {
++                throw new RuntimeException("transient failure on the first batch");
++            }
++        });
++        manager.launch();
++
++        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() ->
++                assertThat(processedBatches.get())
++                        .as("loop keeps processing after a processor failure")
++                        .isGreaterThanOrEqualTo(2));
++
++        manager.stop();
++    }
++
++    private QueueConsumerManager<TbQueueMsg> managerWith(QueueConsumerManager.MsgPackProcessor<TbQueueMsg> processor) {
++        lenient().when(consumer.isStopped()).thenReturn(false);
++        return QueueConsumerManager.<TbQueueMsg>builder()
++                .name("test-consumer")
++                .msgPackProcessor(processor)
++                .pollInterval(POLL_INTERVAL_MS)
++                .consumerCreator(() -> consumer)
++                .consumerExecutor(consumerExecutor)
++                .stopTimeoutMs(SHORT_STOP_TIMEOUT_MS)
++                .build();
++    }
++
++    private void awaitAtLeastOnePoll() {
++        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> verify(consumer, atLeastOnce()).poll(anyLong()));
++    }
++
++    /**
++     * The single-threaded consumer executor can only run this probe task once the
++     * consumer loop has actually finished — a hung loop keeps the thread forever.
++     */
++    private boolean consumerLoopHasExited() {
++        try {
++            consumerExecutor.submit(() -> {
++            }).get(5, TimeUnit.SECONDS);
++            return true;
++        } catch (Exception e) {
++            return false;
++        }
++    }
++
++}

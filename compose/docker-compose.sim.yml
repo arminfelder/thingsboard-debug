@@ -1,0 +1,59 @@
+# Device simulators + verifier. Started via profile "sim" (load generators)
+# or `docker compose run` (seed / verify one-shots).
+services:
+  sim-cloud:
+    build: ../simulator
+    image: tbsync-simulator
+    profiles: [sim]
+    restart: unless-stopped
+    networks: [cloud_net]
+    command: ["python", "load_cloud.py"]
+    environment: &sim-env
+      TB_CLOUD_URL: http://haproxy
+      TB_CLOUD_MQTT_HOST: haproxy
+      TB_CLOUD_MQTT_PORT: 1883
+      TB_EDGE_URL: http://tb-edge:8080
+      TB_EDGE_MQTT_HOST: tb-edge
+      TB_EDGE_MQTT_PORT: 1883
+      TB_TENANT_USER: "${TB_TENANT_USER}"
+      TB_TENANT_PASSWORD: "${TB_TENANT_PASSWORD}"
+      EDGE_NAME: "${EDGE_NAME}"
+      CLOUD_ROUTING_KEY: "${CLOUD_ROUTING_KEY}"
+      CLOUD_ROUTING_SECRET: "${CLOUD_ROUTING_SECRET}"
+      N_EDGE_DEVICES: "${N_EDGE_DEVICES}"
+      N_CLOUD_DEVICES: "${N_CLOUD_DEVICES}"
+      WRITE_PERIOD_SEC: "${WRITE_PERIOD_SEC}"
+      MARKER_PERIOD_SEC: "${MARKER_PERIOD_SEC}"
+    volumes:
+      - ../state:/state
+
+  sim-edge:
+    image: tbsync-simulator
+    profiles: [sim]
+    restart: unless-stopped
+    networks: [edge_net]
+    command: ["python", "load_edge.py"]
+    environment: *sim-env
+    volumes:
+      - ../state:/state
+
+  # One-shots — run with: docker compose run --rm seed / verify
+  seed:
+    image: tbsync-simulator
+    build: ../simulator
+    profiles: [tools]
+    networks: [cloud_net]
+    command: ["python", "seed.py"]
+    environment: *sim-env
+    volumes:
+      - ../state:/state
+
+  verify:
+    image: tbsync-simulator
+    profiles: [tools]
+    networks: [cloud_net, edge_net]
+    command: ["python", "verify.py"]
+    environment: *sim-env
+    volumes:
+      - ../state:/state
+      - ../reports:/reports

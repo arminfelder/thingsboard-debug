@@ -1,0 +1,19 @@
+# jdwp debug overlay — add with: make debug (or -f compose/docker-compose.debug.yml)
+# IntelliJ: Run > Edit Configurations > Remote JVM Debug
+#   tb-core1 -> localhost:5005, tb-core2 -> localhost:5006, tb-edge -> localhost:5105
+services:
+  tb-core1:
+    environment:
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
+    ports:
+      - "5005:5005"
+  tb-core2:
+    environment:
+      JAVA_OPTS: "${JAVA_OPTS_CLOUD} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
+    ports:
+      - "5006:5005"
+  tb-edge:
+    environment:
+      JAVA_OPTS: "${JAVA_OPTS_EDGE} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"
+    ports:
+      - "5105:5005"
